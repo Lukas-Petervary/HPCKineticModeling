@@ -1,13 +1,14 @@
 # FoAM Final Project: Job Surge and Recovery in an HPC Cluster
 
 **Lukas Petervary** · December 2026
+
 [Try the live demo!](https://lukas-petervary.github.io/HPCKineticModeling/)
 
 ## 1 Introduction
 
 A high performance computing (HPC) cluster has $N$ nodes. Users submit jobs that wait in a queue until a scheduler assigns each one to an idle node (one job per node). A running job either finishes, freeing its node, or its node fails (thermal throttling, job corruption, scheduler timeout). A failed node is reset after a delay, and its job returns to the queue. We assume a well-mixed system: any queued job can go to any idle node.
 
-Suppose jobs arrive at a baseline rate $\phi_0$ jobs/sec plus a surge of $\phi_1(t)$ extra jobs/sec lasting $T$ seconds. What is the peak queue wait, and how long after the surge ends for the system to approach nominal job turnaround time (the recovery rate)? Here queue wait is estimated by $N_Q/D$, where $D$ is the dispatch rate defined below.
+Suppose jobs arrive at a baseline rate $\phi_0$ jobs/sec plus a surge of $\phi_1$ extra jobs/sec lasting $T$ seconds. What is the peak queue wait, and how long after the surge ends for the system to approach nominal job turnaround time (the recovery rate)? Here queue wait is estimated by $N_Q/D$, where $D$ is the dispatch rate defined below.
 
 ## 2 Species, Reactions, and Variables
 
@@ -22,9 +23,12 @@ Populations are treated as continuous, with time $t$ in seconds.
 | $N$ | Total nodes, $N = N_I + N_B + N_F$ (constant) |
 | $\phi(t)$ | Job arrival rate (jobs/sec) |
 
-$$
-\phi(t)=\begin{cases}\phi_1 & t_s\le t<t_s+T\\ \phi_0 & \text{otherwise}\end{cases}
-$$
+```math
+\phi(t) = \begin{cases}
+    \phi_1 & t_s \le t \lt t_s+T \\
+    \phi_0 & \text{otherwise}
+\end{cases}
+```
 
 | # | Reaction | $\Delta(N_I,N_B,N_Q,N_F)$ | Process, per capita rate, aggregate rate |
 |---|---|---|---|
