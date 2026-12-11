@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>HPC Surge Predictor</title>
+    <style>
+        :root {
+            --bg: #0e1116;
+            --card: #171b22;
+            --ink: #e6e9ef;
+            --mut: #8b94a3;
+            --line: #2a313c
+        }
+
+        * {
+            box-sizing: border-box
+        }
+
+        body {
+            margin: 0 auto;
+            max-width: 1200px;
+            padding: 14px;
+            background: var(--bg);
+            color: var(--ink);
+            font: 14px/1.45 system-ui, sans-serif
+        }
+
+        h1 {
+            font-size: 20px;
+            margin: 0
+        }
+
+        .sub {
+            color: var(--mut);
+            margin: 2px 0 12px
+        }
+
+        .card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 12px;
+            margin-bottom: 12px
+        }
+
+        h2 {
+            font-size: 12px;
+            letter-spacing: .06em;
+            text-transform: uppercase;
+            color: var(--mut);
+            margin: 0 0 8px
+        }
+
+        .row {
+            display: grid;
+            grid-template-columns:repeat(auto-fit, minmax(340px, 1fr));
+            gap: 12px
+        }
+
+        canvas {
+            display: block;
+            width: 100%
+        }
+
+        table {
+            border-collapse: collapse;
+            width: 100%
+        }
+
+        td, th {
+            padding: 3px 6px;
+            text-align: left;
+            font-weight: 400
+        }
+
+        th, .k {
+            color: var(--mut)
+        }
+
+        .k {
+            font-size: 12px
+        }
+
+        input, select, button {
+            background: #0e1116;
+            color: var(--ink);
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            padding: 5px 8px;
+            font: inherit
+        }
+
+        input {
+            width: 90px
+        }
+
+        button {
+            cursor: pointer
+        }
+
+        button:hover {
+            border-color: #4aa3ff
+        }
+
+        .btns {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 10px;
+            align-items: center
+        }
+
+        .pill {
+            display: inline-block;
+            padding: 1px 8px;
+            border-radius: 99px;
+            background: #222a35;
+            margin: 0 6px 4px 0
+        }
+
+        h2 {
+            cursor: pointer;
+            user-select: none
+        }
+
+        h2::before {
+            content: "▾ "
+        }
+
+        .card.c > *:not(h2) {
+            display: none
+        }
+
+        .card.c h2 {
+            margin: 0
+        }
+
+        .card.c h2::before {
+            content: "▸ "
+        }
+    </style>
+</head>
+<body>
+<h1>HPC cluster surge predictor</h1>
+<p class="sub">A stochastic cluster runs live. When the arrival graph spikes, a kinetic model (RK4) restarts from the
+    live state every tick, uses the measured surge rate, and projects when queue wait returns to nominal.</p>
+
+<div class="card"><h2>Parameters</h2>
+    <table id="params"></table>
+    <p class="k" style="margin:6px 0 0">The model uses these values exactly (τC, τF, τR, τD and the baseline rate are
+        treated as perfectly measured). It does not know the surge rate or when the surge will end; it estimates the
+        rate from arrivals.</p>
+    <div class="btns">
+        <button id="surge">Start surge</button>
+        <button id="pause">Pause</button>
+        <button id="reset">Reset</button>
+        <label class="k">Speed <select id="speed">
+            <option value="1">1×</option>
+            <option value="2" selected>2×</option>
+            <option value="4">4×</option>
+            <option value="8">8×</option>
+            <option value="16">16×</option>
+        </select></label>
+    </div>
+</div>
+
+<div class="row">
+    <div class="card"><h2>Compute nodes</h2>
+        <canvas id="nodes" style="height:230px"></canvas>
+        <div class="k" style="margin-top:6px"><span style="color:#2ecc71">■</span> idle &nbsp;<span
+                style="color:#ff4d4d">■</span> busy &nbsp;<span
+                style="color:#f5a524">■</span> failed, resetting
+        </div>
+    </div>
+    <div class="card"><h2>Job queue</h2>
+        <canvas id="queue" style="height:150px"></canvas>
+        <div class="k" style="margin:6px 0 10px"><span style="color:#8fc7ff">■</span> dispatched next cycle &nbsp;<span
+                style="color:#2f6fb5">■</span> waiting beyond the idle pool
+        </div>
+        <div id="stats"></div>
+    </div>
+</div>
+
+<div class="card"><h2>Incoming jobs, last 60 s (1 s average)</h2>
+    <canvas id="arr" style="height:170px"></canvas>
+    <div class="k">Dashed: baseline estimate (grey) and spike threshold at 5σ (red).</div>
+</div>
+
+<div class="row">
+    <div class="card"><h2>Projected state if the surge ends now</h2>
+        <canvas id="proj" style="height:240px"></canvas>
+    </div>
+    <div class="card"><h2>Projected queue wait</h2>
+        <canvas id="wait" style="height:240px"></canvas>
+    </div>
+</div>
+<div class="card"><h2>Prediction summary</h2>
+    <div id="pred"></div>
+</div>
+<p class="k">Solid lines: live cluster. Dashed lines: RK4 forecast from the current state. Nominal wait means the queue
+    is no longer than the idle pool, so wait = τD.</p>
+
+<script>
+    const $ = id => document.getElementById(id);
+    const P = {N: 100, tC: 5, tF: 7, tR: .5, tD: .5, p0: 5, ps: 20};
+    const LB = {
+        N: 'Nodes N',
+        tC: 'Job time τC (s)',
+        tF: 'Time to failure τF (s)',
+        tR: 'Reset time τR (s)',
+        tD: 'Scheduler cycle τD (s)',
+        p0: 'Baseline arrivals (jobs/s)',
+        ps: 'Surge arrivals (jobs/s)'
+    };
+    let S, speed = 2, paused = false;
+    const ex = m => -Math.log(1 - Math.random()) * m;
+
+    function pois(m) {
+        m = Math.min(m, 50);
+        const L = Math.exp(-m);
+        let k = 0, p = 1;
+        do {
+            k++;
+            p *= Math.random()
+        } while (p > L);
+        return k - 1
+    }
+
+    /* kinetic model, state y=[idle,busy,queued,failed], saturated dispatch D=min(Q,I)/tD */
+    function rhs(y, phi, p) {
+        const D = Math.max(0, Math.min(y[2], y[0])) / p.tD;
+        return [-D + y[1] / p.tC + y[3] / p.tR, D - y[1] / p.tC - y[1] / p.tF, phi - D + y[3] / p.tR, y[1] / p.tF - y[3] / p.tR]
+    }
+
+    function rk4(y, phi, p, h) {
+        const a = rhs(y, phi, p), b = rhs(y.map((v, i) => v + h / 2 * a[i]), phi, p),
+            c = rhs(y.map((v, i) => v + h / 2 * b[i]), phi, p), d = rhs(y.map((v, i) => v + h * c[i]), phi, p);
+        return y.map((v, i) => v + h / 6 * (a[i] + 2 * b[i] + 2 * c[i] + d[i]))
+    }
+
+    const wt = (c, tD) => c[2] <= c[0] ? tD : tD * c[2] / Math.max(c[0], 1);
+
+    function init() {
+        const p = {tC: P.tC, tF: P.tF, tR: P.tR, tD: P.tD}, N = P.N;
+        let y = [N, 0, 0, 0];
+        for (let i = 0; i < 1600; i++) y = rk4(y, P.p0, p, .05);
+        const nb = Math.round(y[1]), nf = Math.round(y[3]), st = [];
+        for (let i = 0; i < N; i++) st.push(i < nb ? 1 : i < nb + nf ? 2 : 0);
+        for (let i = N - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [st[i], st[j]] = [st[j], st[i]]
+        }
+        const n = st.map(s => {
+            const o = {s, t: 0, d: 1, f: false};
+            if (s == 1) {
+                const c = ex(p.tC), f = ex(p.tF);
+                o.f = f < c;
+                o.t = Math.min(c, f);
+                o.d = o.t * (1 + Math.random() * 1.5)
+            }
+            if (s == 2) {
+                o.t = ex(p.tR);
+                o.d = o.t * (1 + Math.random())
+            }
+            return o
+        });
+        S = {
+            n,
+            q: Math.round(y[2]),
+            t: 0,
+            bins: [0],
+            bi: 0,
+            A: 0,
+            hist: [],
+            acc: 0,
+            on: false,
+            ss: null,
+            se: null,
+            mode: 'watch',
+            base: P.p0,
+            pred: null
+        };
+        $('surge').textContent = 'Start surge';
+    }
+
+    function cnt() {
+        let a = 0, b = 0, f = 0;
+        for (const n of S.n) {
+            n.s == 0 ? a++ : n.s == 1 ? b++ : f++
+        }
+        return [a, b, S.q, f]
+    }
+
+    /* live stochastic cluster (a jump process whose mean field is the ODE above) */
+    function step(dt) {
+        const N = S.n.length, ph = S.on ? P.ps : P.p0, idle = [];
+        const a = pois(ph * dt);
+        S.q += a;
+        S.A += a;
+        S.bins[S.bins.length - 1] += a;
+        for (let i = 0; i < N; i++) {
+            const n = S.n[i];
+            if (n.s) {
+                n.t -= dt;
+                if (n.t <= 0) {
+                    if (n.s == 1) {
+                        if (n.f) {
+                            n.s = 2;
+                            n.t = n.d = ex(P.tR)
+                        } else n.s = 0
+                    } else {
+                        n.s = 0;
+                        S.q++
+                    }
+                }
+            }
+            if (!n.s) idle.push(i)
+        }
+        const k = Math.min(pois(Math.min(S.q, idle.length) / P.tD * dt), S.q, idle.length);
+        for (let j = 0; j < k; j++) {
+            const r = j + Math.floor(Math.random() * (idle.length - j));
+            [idle[j], idle[r]] = [idle[r], idle[j]];
+            const n = S.n[idle[j]], c = ex(P.tC), f = ex(P.tF);
+            n.s = 1;
+            n.f = f < c;
+            n.t = n.d = Math.min(c, f);
+            S.q--
+        }
+        S.t += dt;
+        const i = Math.floor(S.t / .25);
+        if (i > S.bi) {
+            S.bi = i;
+            S.bins.push(0);
+            onBin()
+        }
+    }
+
+    /* spike detector + scientist */
+    function onBin() {
+        const c = cnt();
+        S.hist.push({t: S.t, c, A: S.A});
+        if (S.hist.length > 3000) S.hist.shift();
+        const n = S.bins.length;
+        if (n < 10) return;
+        const r2 = S.bins.slice(n - 9, n - 1).reduce((a, b) => a + b, 0) / 2;
+        S.r2 = r2;
+        if (S.mode == 'watch') {
+            if (r2 > S.base + 5 * Math.sqrt(S.base / 2) && r2 > 1.5 * S.base) {
+                S.mode = 'track';
+                S.det = S.t;
+                S.ts = S.t - 1;
+                S.baseF = S.base;
+                S.calm = 0;
+                S.ok = 0;
+                S.over = false;
+                S.rec = null;
+                S.hold = 0;
+                S.f0 = null;
+                const hs = S.hist.find(h => h.t >= S.ts) || S.hist[0];
+                S.A0 = hs.A;
+                S.tA = hs.t;
+            } else S.base += (r2 - S.base) * .0125;
+        }
+        if (S.mode == 'track') {
+            const lim = S.baseF + 2 * Math.sqrt(S.baseF / 2);
+            if (!S.over) {
+                S.calm = r2 < lim ? S.calm + .25 : 0;
+                if (S.calm >= 2) S.over = true
+            } else if (S.rec == null) {
+                S.ok = c[2] <= c[0] ? S.ok + .25 : 0;
+                if (S.ok >= 2) S.rec = S.t - 2
+            } else if ((S.hold += .25) >= 8) {
+                S.mode = 'watch';
+                S.base = S.baseF
+            }
+            S.pred = predict();
+            if (S.over && S.f0 == null) S.f0 = S.pred.ret ?? S.t;
+        }
+    }
+
+    function run(o, rate, end) {
+        const p = {tC: P.tC, tF: P.tF, tR: P.tR, tD: P.tD}, h = .125, out = {t: [], y: [], w: []};
+        let y = o.c.slice();
+        for (let k = 0; ; k++) {
+            const t = o.t + k * h;
+            if (k % 2 == 0) {
+                out.t.push(t);
+                out.y.push(y);
+                out.w.push(wt(y, p.tD))
+            }
+            if (t >= end) break;
+            y = rk4(y, rate(t), p, h);
+        }
+        let pk = 0;
+        out.w.forEach((w, i) => {
+            if (w > out.w[pk] + 1e-9) pk = i
+        });
+        out.pw = out.w[pk];
+        out.ret = null;
+        if (out.pw > p.tD * 1.001) for (let i = pk + 1; i < out.w.length; i++) if (out.w[i] <= p.tD * 1.001) {
+            out.ret = out.t[i];
+            break
+        }
+        return out;
+    }
+
+    function predict() {
+        const o = S.hist[S.hist.length - 1], lam = S.t - S.tA >= 1.5 ? (S.A - S.A0) / (S.t - S.tA) : S.r2,
+            out = run(o, () => P.p0, o.t + 60);
+        out.lam = lam;
+        out.cont = S.over ? null : run(o, () => lam, o.t + 60);
+        return out;
+    }
+
+    /* drawing */
+    function setup(c) {
+        const d = devicePixelRatio || 1;
+        c.width = c.clientWidth * d;
+        c.height = c.clientHeight * d;
+        const g = c.getContext('2d');
+        g.setTransform(d, 0, 0, d, 0, 0);
+        return g
+    }
+
+    const fm = y => y < 10 ? y.toFixed(1) : Math.round(y);
+
+    function plot(c, o) {
+        const g = setup(c), W = c.clientWidth, H = c.clientHeight, L = 38, R = 8, T = 6, B = 20, w = W - L - R,
+            h = H - T - B, X = x => L + (x - o.x0) / (o.x1 - o.x0) * w, Y = y => T + h - (y - o.y0) / (o.y1 - o.y0) * h;
+        g.font = '11px system-ui';
+        g.lineWidth = 1;
+        for (let i = 0; i <= 4; i++) {
+            const y = o.y0 + (o.y1 - o.y0) * i / 4;
+            g.strokeStyle = '#232a35';
+            g.beginPath();
+            g.moveTo(L, Y(y));
+            g.lineTo(W - R, Y(y));
+            g.stroke();
+            g.fillStyle = '#8b94a3';
+            g.textAlign = 'right';
+            g.fillText(fm(y), L - 5, Y(y) + 4)
+        }
+        for (let i = 0; i <= 5; i++) {
+            const x = o.x0 + (o.x1 - o.x0) * i / 5;
+            g.textAlign = 'center';
+            g.fillStyle = '#8b94a3';
+            g.fillText(Math.round(x) + 's', X(x), H - 6)
+        }
+        g.save();
+        g.beginPath();
+        g.rect(L, T, w, h);
+        g.clip();
+        g.lineWidth = 1.5;
+        for (const a of o.h || []) {
+            g.strokeStyle = a.c;
+            g.setLineDash([4, 4]);
+            g.beginPath();
+            g.moveTo(L, Y(a.y));
+            g.lineTo(W - R, Y(a.y));
+            g.stroke()
+        }
+        for (const a of o.v || []) {
+            if (a.x < o.x0 || a.x > o.x1) continue;
+            g.strokeStyle = a.c;
+            g.setLineDash([2, 3]);
+            g.beginPath();
+            g.moveTo(X(a.x), T);
+            g.lineTo(X(a.x), T + h);
+            g.stroke();
+            g.fillStyle = a.c;
+            g.textAlign = 'left';
+            g.fillText(a.l, X(a.x) + 3, T + 11 + (a.r || 0) * 12)
+        }
+        for (const s of o.s) {
+            g.strokeStyle = s.c;
+            g.setLineDash(s.d ? [6, 4] : []);
+            g.beginPath();
+            s.p.forEach((q, i) => i ? g.lineTo(X(q[0]), Y(q[1])) : g.moveTo(X(q[0]), Y(q[1])));
+            g.stroke()
+        }
+        g.restore();
+        g.setLineDash([]);
+        o.s.filter(s => s.n).forEach((s, i) => {
+            g.fillStyle = s.c;
+            g.textAlign = 'right';
+            g.fillText(s.n, W - R - 4, T + 12 + i * 12)
+        });
+    }
+
+    function drawNodes() {
+        const c = $('nodes'), g = setup(c), W = c.clientWidth, H = c.clientHeight, N = S.n.length,
+            cols = Math.ceil(Math.sqrt(N * W / H)), rows = Math.ceil(N / cols), s = Math.min(W / cols, H / rows),
+            pd = s * .08;
+        g.strokeStyle = '#2a313c';
+        S.n.forEach((n, i) => {
+            const x = (i % cols) * s + pd, y = Math.floor(i / cols) * s + pd, f = Math.max(0, n.t / n.d);
+            g.fillStyle = n.s == 0 ? '#2ecc71' : n.s == 2 ? '#f5a524' : `rgb(${255 * f | 0},${30 * f | 0},${30 * f | 0})`;
+            g.fillRect(x, y, s - 2 * pd, s - 2 * pd);
+            g.strokeRect(x, y, s - 2 * pd, s - 2 * pd)
+        });
+    }
+
+    function drawQueue() {
+        const c = $('queue'), g = setup(c), W = c.clientWidth, H = c.clientHeight, s = 9, cols = Math.floor(W / s),
+            cap = cols * Math.floor(H / s), [ni] = cnt(), q = S.q, show = q > cap ? cap - 8 : q;
+        for (let i = 0; i < show; i++) {
+            g.fillStyle = i < ni ? '#8fc7ff' : '#2f6fb5';
+            g.fillRect((i % cols) * s + 1, Math.floor(i / cols) * s + 1, s - 2, s - 2)
+        }
+        if (q > show) {
+            g.fillStyle = '#e6e9ef';
+            g.font = '12px system-ui';
+            g.textAlign = 'right';
+            g.fillText('+' + (q - show) + ' more', W - 2, H - 4)
+        }
+    }
+
+    function drawArr() {
+        const b = S.bins, n = b.length - 1, pts = [];
+        for (let i = Math.max(3, n - 240); i < n; i++) pts.push([(i + 1) * .25, b[i] + b[i - 1] + b[i - 2] + b[i - 3]]);
+        const bs = S.mode == 'watch' ? S.base : S.baseF, th = bs + 5 * Math.sqrt(bs / 2), x1 = Math.max(60, S.t);
+        plot($('arr'), {
+            x0: x1 - 60,
+            x1,
+            y0: 0,
+            y1: Math.max(10, th * 1.3, ...pts.map(p => p[1])) * 1.1,
+            s: [{p: pts, c: '#4aa3ff'}],
+            h: [{y: bs, c: '#8b94a3'}, {y: th, c: '#ff4d4d'}],
+            v: [{x: S.ss ?? -1, c: '#777', l: 'true start'}, {
+                x: S.det ?? -1,
+                c: '#f5a524',
+                l: 'spike detected',
+                r: 1
+            }, {x: S.se ?? -1, c: '#777', l: 'true end', r: 2}]
+        });
+    }
+
+    function drawProj() {
+        const pr = S.pred, c1 = $('proj'), c2 = $('wait');
+        if (!pr) {
+            for (const c of [c1, c2]) {
+                const g = setup(c);
+                g.fillStyle = '#8b94a3';
+                g.font = '13px system-ui';
+                g.textAlign = 'center';
+                g.fillText('Watching arrivals for a spike…', c.clientWidth / 2, c.clientHeight / 2)
+            }
+            return
+        }
+        const x0 = S.ts - 10, x1 = pr.t[pr.t.length - 1], hs = S.hist.filter(h => h.t >= x0),
+            cols = ['#2ecc71', '#ff4d4d', '#4aa3ff', '#f5a524'], nm = ['idle', 'busy', 'queued', 'failed'];
+        const v = [{x: S.ts, c: '#f5a524', l: 'est. start'}, {x: S.t, c: '#8b94a3', l: 'now', r: 1}];
+        const R = S.over ? S.f0 : pr.ret;
+        if (R != null) v.push({x: R, c: '#2ecc71', l: S.over ? 'forecast return' : 'return if surge ends now', r: 2});
+        if (S.rec != null) v.push({x: S.rec, c: '#ffffff', l: 'actual return', r: 3});
+        const s = [];
+        cols.forEach((c, j) => {
+            s.push({p: pr.t.map((t, i) => [t, pr.y[i][j]]), c, d: 1, n: nm[j]});
+            s.push({p: hs.map(h => [h.t, h.c[j]]), c})
+        });
+        const ym = Math.max(...s.flatMap(a => a.p.map(q => q[1])));
+        plot(c1, {x0, x1, y0: 0, y1: ym * 1.1 + 1, s, v});
+        const wl = hs.map(h => [h.t, wt(h.c, P.tD)]), wm = pr.t.map((t, i) => [t, pr.w[i]]);
+        plot(c2, {
+            x0,
+            x1,
+            y0: 0,
+            y1: Math.max(...wl.map(q => q[1]), ...pr.w, ...(pr.cont ? pr.cont.w : [])) * 1.15,
+            s: [{p: wm, c: '#4cc9a8', d: 1, n: 'if surge ends now'}, {
+                p: wl,
+                c: '#e6e9ef',
+                n: 'live'
+            }, ...(pr.cont ? [{
+                p: pr.cont.t.map((t, i) => [t, pr.cont.w[i]]),
+                c: '#b388ff',
+                d: 1,
+                n: 'if surge continues'
+            }] : [])],
+            h: [{y: P.tD, c: '#555'}],
+            v
+        });
+    }
+
+    function text() {
+        const [a, b, q, f] = cnt(), w = wt([a, b, q, f], P.tD), pr = S.pred;
+        $('stats').innerHTML = `<span class="pill">t = ${S.t.toFixed(1)} s</span><span class="pill">idle ${a}</span><span class="pill">busy ${b}</span><span class="pill">queued ${q}</span><span class="pill">failed ${f}</span><span class="pill">wait ≈ ${w.toFixed(2)} s</span>`;
+        let h = S.mode == 'watch' && !pr ? 'Status: watching for a spike…' : `Status: <b>${S.mode == 'track' ? (S.over ? 'surge over, waiting for recovery' : 'spike detected, tracking') : 'recovered, watching again'}</b> (detected at t = ${S.det.toFixed(1)} s)`;
+        if (pr) {
+            if (!S.over) h += `<br><span class="k">Observed surge rate ≈ ${pr.lam.toFixed(1)} jobs/s.</span>`;
+            h += `<br>${S.over ? 'Forecast' : 'If the surge ends right now'}: ` + (pr.ret == null ? 'wait is already nominal.' : `wait returns to nominal at t = <b>${pr.ret.toFixed(1)} s</b>, ${Math.max(0, pr.ret - S.t).toFixed(1)} s from now.`);
+            if (pr.cont) h += `<br>If it continues at that rate: wait reaches <b>${pr.cont.w[pr.cont.w.length - 1].toFixed(1)} s</b> within 60 s.`;
+            if (S.rec != null) h += `<br>Actual return at t = <b>${S.rec.toFixed(1)} s</b> (forecast made when the surge ended: t = ${S.f0.toFixed(1)} s, off by ${(S.f0 - S.rec).toFixed(1)} s).`;
+        }
+        $('pred').innerHTML = h;
+    }
+
+    let last = 0;
+
+    function frame(ts) {
+        requestAnimationFrame(frame);
+        const dt = Math.min((ts - last) / 1000, .1);
+        last = ts;
+        if (!paused) {
+            S.acc += dt * speed;
+            while (S.acc >= .02) {
+                step(.02);
+                S.acc -= .02
+            }
+        }
+        drawNodes();
+        drawQueue();
+        drawArr();
+        drawProj();
+        text();
+    }
+
+    /* controls */
+    const tb = $('params');
+    tb.innerHTML = Object.entries(P).map(([k, v]) => `<tr><td>${LB[k]}</td><td><input type="number" step="any" min="0" data-k="${k}" value="${v}"></td></tr>`).join('');
+    tb.onchange = e => {
+        const i = e.target, k = i.dataset.k;
+        let v = parseFloat(i.value);
+        if (!(v > 0)) {
+            i.value = P[k];
+            return
+        }
+        if (k == 'N') {
+            v = Math.max(4, Math.min(400, Math.round(v)));
+            i.value = v
+        }
+        P[k] = v;
+        if (k == 'N') init()
+    };
+    $('surge').onclick = e => {
+        S.on = !S.on;
+        if (S.on) S.ss = S.t; else S.se = S.t;
+        e.target.textContent = S.on ? 'End surge' : 'Start surge'
+    };
+    $('pause').onclick = e => {
+        paused = !paused;
+        e.target.textContent = paused ? 'Resume' : 'Pause'
+    };
+    $('reset').onclick = () => init();
+    $('speed').onchange = e => speed = +e.target.value;
+    document.querySelectorAll('.card>h2').forEach(h => {
+        h.tabIndex = 0;
+        h.onclick = () => h.parentElement.classList.toggle('c');
+        h.onkeydown = e => {
+            if (e.key == 'Enter' || e.key == ' ') {
+                e.preventDefault();
+                h.click()
+            }
+        }
+    });
+    init();
+    requestAnimationFrame(frame);
+</script>
+</body>
+</html>
